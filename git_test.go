@@ -171,3 +171,49 @@ func TestHeadFromFiles(t *testing.T) {
 	}
 	same("packed refs")
 }
+
+// A shallow clone's oldest commit has no parent in the clone; it is read as changing nothing, not as adding every
+// file (codist-git#8), while the commit after it keeps its own changes and a full clone's first commit is unchanged.
+func TestShallowBoundary(t *testing.T) {
+	full := newRepo(t)
+	run := func(dir string, args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=T", "-c", "user.email=t@t"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	os.WriteFile(filepath.Join(full.Root, "B.java"), []byte("class B {}\n"), 0o644)
+	run(full.Root, "add", ".")
+	run(full.Root, "commit", "-q", "-m", "Add B")
+	dir := filepath.Join(t.TempDir(), "clone")
+	run(t.TempDir(), "clone", "-q", "--depth", "2", "file://"+full.Root, dir)
+	r, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := r.Log(10)
+	if err != nil || len(log) != 2 {
+		t.Fatalf("log: %v %v", log, err)
+	}
+	head, boundary := log[0], log[1]
+	if head.Shallow || !boundary.Shallow || boundary.Subject != "Change A" {
+		t.Errorf("shallow marks: head %v, boundary %v %q", head.Shallow, boundary.Shallow, boundary.Subject)
+	}
+	c, ch, err := r.Show(boundary.SHA)
+	if err != nil || !c.Shallow || len(ch) != 0 {
+		t.Errorf("boundary: shallow %v, %d changes, %v", c.Shallow, len(ch), err)
+	}
+	if g, _ := r.Get(boundary.SHA); !g.Shallow {
+		t.Error("Get does not mark the boundary")
+	}
+	_, ch, _ = r.Show(head.SHA)
+	if len(ch) != 1 || ch[0].Path != "B.java" {
+		t.Errorf("commit after the boundary: %+v", ch)
+	}
+	flog, _ := full.Log(10)
+	first := flog[len(flog)-1]
+	c, ch, _ = full.Show(first.SHA)
+	if c.Shallow || first.Shallow || len(ch) != 1 || ch[0].Status != "added" {
+		t.Errorf("a full clone's first commit: shallow %v, changes %+v", c.Shallow, ch)
+	}
+}

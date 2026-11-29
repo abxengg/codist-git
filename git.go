@@ -42,6 +42,9 @@ type Commit struct {
 	Subject string    `json:"subject"`
 	Body    string    `json:"body"`
 	Parents []string  `json:"parents"`
+	// Shallow is true for the oldest commit of a shallow clone: git did not fetch its parent, so it shows no parent
+	// and what the commit changed cannot be known. Show returns no changes for it.
+	Shallow bool `json:"shallow,omitempty"`
 }
 
 // FileChange is one file a commit changed, with the new-side line numbers it added or changed.
@@ -170,7 +173,46 @@ func (r *Repo) LogRef(ref string, limit int) ([]Commit, error) {
 		cs = append(cs, Commit{SHA: f[0], Short: f[0][:min(7, len(f[0]))], Author: f[1], Time: time.Unix(at, 0),
 			Parents: strings.Fields(f[3]), Subject: f[4], Body: strings.TrimSpace(f[5])})
 	}
+	r.markShallow(cs)
 	return cs, nil
+}
+
+// shallow is the set of commits whose parents a shallow clone did not fetch, from git's shallow file. It is empty
+// for a full clone, so a project's real first commit is read as adding its files.
+func (r *Repo) shallow() map[string]bool {
+	out, err := r.run("rev-parse", "--git-path", "shallow")
+	if err != nil {
+		return nil
+	}
+	path := strings.TrimSpace(out)
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(r.Root, path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil // no shallow file: a full clone
+	}
+	set := map[string]bool{}
+	for _, l := range strings.Fields(string(data)) {
+		set[l] = true
+	}
+	return set
+}
+
+// markShallow sets Shallow on the commits of a list that are a shallow clone's boundary.
+func (r *Repo) markShallow(cs []Commit) {
+	var set map[string]bool
+	for i := range cs {
+		if len(cs[i].Parents) > 0 {
+			continue
+		}
+		if set == nil {
+			if set = r.shallow(); set == nil {
+				return
+			}
+		}
+		cs[i].Shallow = set[cs[i].SHA]
+	}
 }
 
 // Get reads one commit.
@@ -182,7 +224,11 @@ func (r *Repo) Get(sha string) (Commit, error) {
 	if err != nil {
 		return Commit{}, err
 	}
-	return parseCommit(out, sha)
+	c, err := parseCommit(out, sha)
+	if err == nil && len(c.Parents) == 0 {
+		c.Shallow = r.shallow()[c.SHA]
+	}
+	return c, err
 }
 
 const commitFormat = "%H" + sep + "%an" + sep + "%at" + sep + "%P" + sep + "%s" + sep + "%b" + end
@@ -212,6 +258,13 @@ func (r *Repo) Show(sha string) (Commit, []FileChange, error) {
 	c, err := parseCommit(head, sha)
 	if err != nil {
 		return Commit{}, nil, err
+	}
+	if len(c.Parents) == 0 && r.shallow()[c.SHA] {
+		// git shows the oldest commit of a shallow clone as adding every file, because its parent was not fetched.
+		// Read that way, each check ran on the whole project (codist-git#8): it changed nothing that can be read.
+		c.Shallow = true
+		logger().Debug("shallow boundary not read", "sha", c.Short)
+		return c, nil, nil
 	}
 	if len(c.Parents) > 1 {
 		diff, err = r.run("show", "--format=", "--no-color", "-M", "-U3", "--no-ext-diff", "--remerge-diff", c.SHA, "--")
@@ -530,5 +583,6 @@ func (r *Repo) LogFile(path string, limit int) []Commit {
 		at, _ := strconv.ParseInt(f[2], 10, 64)
 		cs = append(cs, Commit{SHA: f[0], Short: f[0][:min(7, len(f[0]))], Author: f[1], Time: time.Unix(at, 0), Parents: strings.Fields(f[3]), Subject: f[4], Body: strings.TrimSpace(f[5])})
 	}
+	r.markShallow(cs)
 	return cs
 }
